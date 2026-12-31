@@ -549,13 +549,66 @@ def bot2_group_message_handler(message):
     bot2_group_message_listener(message)
 
 
+
+import uuid
+
 # ============================================================
-# BOT 2 — ONE-TIME TASK REQUEUE
+# ADMIN COMMAND: /tasks — MANUAL TASK REQUEUE
 # ============================================================
 
-def bot2_requeue_specific_task_once():
+def bot2_is_authorized_admin(message):
+    try:
+        return (
+            ADMIN_ID is not None
+            and message.from_user is not None
+            and int(message.from_user.id) == int(ADMIN_ID)
+        )
+    except Exception:
+        return False
 
-    task_id = "f95a85fc-0d67-45ce-9a52-567b2150ac94"
+
+@bot.message_handler(commands=["tasks"])
+def bot2_tasks_command(message):
+
+    if not bot2_is_authorized_admin(message):
+        return
+
+    sent = bot.send_message(
+        message.chat.id,
+        "📋 SEND TASK ID\n\n"
+        "Ka turo Task ID ɗin da kake son mayarwa PENDING.\n\n"
+        "Rubuta /cancel idan ba ka son ci gaba."
+    )
+
+    bot.register_next_step_handler(
+        sent,
+        bot2_process_task_requeue
+    )
+
+
+def bot2_process_task_requeue(message):
+
+    if not bot2_is_authorized_admin(message):
+        return
+
+    task_id = (message.text or "").strip()
+
+    if task_id.lower() == "/cancel":
+        bot.send_message(
+            message.chat.id,
+            "❌ An soke aikin."
+        )
+        return
+
+    try:
+        task_id = str(uuid.UUID(task_id))
+    except (ValueError, AttributeError):
+        bot.send_message(
+            message.chat.id,
+            "❌ Task ID ba daidai ba ne.\n"
+            "Ka sake amfani da /tasks."
+        )
+        return
 
     conn = None
     cur = None
@@ -564,25 +617,40 @@ def bot2_requeue_specific_task_once():
         conn = get_all_chat_db_conn()
         cur = conn.cursor()
 
-        # Persistent record prevents the same task being reset
-        # again after Render restarts.
+        # Lock the task while checking and updating it.
         cur.execute("""
-            CREATE TABLE IF NOT EXISTS bot2_manual_requeue_once (
-                task_id UUID PRIMARY KEY,
-                requeued_at TIMESTAMPTZ DEFAULT NOW()
-            )
-        """)
+            SELECT task_id, status, task_type
+            FROM tasks
+            WHERE task_id = %s
+            FOR UPDATE
+        """, (task_id,))
 
-        cur.execute("""
-            WITH claimed AS (
-                INSERT INTO bot2_manual_requeue_once (task_id)
-                SELECT task_id
-                FROM tasks
-                WHERE task_id = %s
-                  AND LOWER(status) = 'complete'
-                ON CONFLICT (task_id) DO NOTHING
-                RETURNING task_id
+        task = cur.fetchone()
+
+        if not task:
+            conn.rollback()
+
+            bot.send_message(
+                message.chat.id,
+                "❌ BA A GA TASK ƊIN BA.\n\n"
+                f"Task ID: {task_id}"
             )
+            return
+
+        old_status = str(task[1] or "").lower()
+
+        if old_status == "pending":
+            conn.commit()
+
+            bot.send_message(
+                message.chat.id,
+                "ℹ️ TASK ƊIN TUNI YANA PENDING.\n\n"
+                f"Task ID: {task_id}"
+            )
+            return
+
+        # Reset task for a fresh manual retry.
+        cur.execute("""
             UPDATE tasks
             SET
                 status = 'pending',
@@ -592,51 +660,60 @@ def bot2_requeue_specific_task_once():
                 started_at = NULL,
                 completed_at = NULL,
                 error_message = NULL,
+                attempts = 0,
                 updated_at = NOW()
             WHERE task_id = %s
-              AND LOWER(status) = 'complete'
-              AND task_id IN (
-                  SELECT task_id FROM claimed
-              )
             RETURNING task_id
-        """, (task_id, task_id))
+        """, (task_id,))
 
-        result = cur.fetchone()
+        updated = cur.fetchone()
         conn.commit()
 
-        if result:
-            print(
-                f"✅ TASK {task_id} SUCCESSFULLY "
-                "MOVED FROM COMPLETE TO PENDING"
+        if updated:
+            bot.send_message(
+                message.chat.id,
+                "✅ AN GANO TASK ƊIN!\n\n"
+                f"🆔 Task ID: {task_id}\n"
+                f"📌 Task Type: {task[2]}\n"
+                f"📥 Tsohon Status: {old_status}\n"
+                "🟢 Sabon Status: PENDING\n\n"
+                "An gyara status ɗin cikin database."
             )
         else:
-            print(
-                f"ℹ️ TASK {task_id}: "
-                "Already requeued, not complete, or not found."
+            bot.send_message(
+                message.chat.id,
+                "❌ Ba a samu nasarar canza status ba."
             )
 
-    except Exception:
+    except Exception as e:
+
         if conn:
             conn.rollback()
 
-        print("❌ ONE-TIME TASK REQUEUE FAILED")
         BOT2_LOGGER.exception(
-            "BOT2 ONE-TIME TASK REQUEUE ERROR"
+            "ADMIN MANUAL TASK REQUEUE FAILED"
+        )
+
+        bot.send_message(
+            message.chat.id,
+            "❌ AN SAMU MATSALA WAJEN GYARA TASK.\n"
+            f"Error: {str(e)[:1000]}"
         )
 
     finally:
         if cur:
             cur.close()
+
         if conn:
             conn.close()
 
 
-# Run once during Bot 2 startup
-bot2_requeue_specific_task_once()
+# ============================================================
+# END ADMIN TASK REQUEUE COMMAND
+# ============================================================
 
-# ============================================================
-# END ONE-TIME TASK REQUEUE
-# ============================================================
+
+
 
 
 # BOT 2 — FULL DEBUG MOVIE SCANNER
@@ -747,6 +824,132 @@ _BOT2_PENDING_LOCK = threading.RLock()
 
 
 # ============================================================
+
+
+# ============================================================
+# BOT 2 — ONE-TIME REPAIR OF MASTER MOVIE TASK
+# ============================================================
+
+def bot2_repair_master_task_once():
+
+    task_id = "f95a85fc-0d67-45ce-9a52-567b2150ac94"
+
+    conn = None
+    cur = None
+
+    try:
+        conn = get_all_chat_db_conn()
+        cur = conn.cursor()
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS bot2_manual_task_repairs (
+                task_id UUID PRIMARY KEY,
+                repaired_at TIMESTAMPTZ DEFAULT NOW()
+            )
+        """)
+
+        cur.execute("""
+            SELECT task_id, user_id, status
+            FROM tasks
+            WHERE task_id = %s
+            FOR UPDATE
+        """, (task_id,))
+
+        task = cur.fetchone()
+
+        if not task:
+            conn.rollback()
+            print("❌ MASTER TASK NOT FOUND:", task_id)
+            return
+
+        cur.execute("""
+            INSERT INTO bot2_manual_task_repairs (task_id)
+            VALUES (%s)
+            ON CONFLICT (task_id) DO NOTHING
+            RETURNING task_id
+        """, (task_id,))
+
+        if not cur.fetchone():
+            conn.commit()
+            print("ℹ️ MASTER TASK ALREADY REPAIRED")
+            return
+
+        result = {
+            "title": "Master",
+            "movie_title": "Master",
+            "movie_name": "Master",
+            "year": "2027",
+            "movie_year": "2027",
+            "lead_actor": "Ban gane ba",
+            "main_actor": "Ban gane ba",
+            "actor": "Ban gane ba",
+            "gemini_model": "MANUAL_ADMIN_REPAIR",
+            "frames_extracted": 10,
+            "dubbing_company": "",
+            "media_type": "video",
+            "result_type": "movie_identification",
+            "image_match_type": "original_movie_title",
+            "moderation_label": "",
+            "multiple_movies": False,
+            "identified_at": datetime.now(
+                timezone.utc
+            ).isoformat()
+        }
+
+        cur.execute("""
+            UPDATE tasks
+            SET
+                result_json = %s::jsonb,
+                status = 'completed',
+                completed_at = NOW(),
+                heartbeat_at = NOW(),
+                lease_until = NULL,
+                assigned_worker = NULL,
+                error_message = NULL,
+                updated_at = NOW()
+            WHERE task_id = %s
+            RETURNING task_id
+        """, (
+            json.dumps(result),
+            task_id
+        ))
+
+        updated = cur.fetchone()
+
+        if not updated:
+            conn.rollback()
+            print("❌ MASTER TASK UPDATE FAILED")
+            return
+
+        conn.commit()
+
+        print("✅ MASTER TASK REPAIRED SUCCESSFULLY")
+        print("Movie: Master")
+        print("Year: 2027")
+        print("Status: completed")
+
+    except Exception:
+        if conn:
+            conn.rollback()
+
+        BOT2_LOGGER.exception(
+            "MASTER TASK ONE-TIME REPAIR FAILED"
+        )
+
+    finally:
+        if cur:
+            cur.close()
+        if conn:
+            conn.close()
+
+
+# Run once when Bot 2 starts
+bot2_repair_master_task_once()
+
+# ============================================================
+# END MASTER TASK REPAIR
+# ============================================================
+
 
 # ============================================================
 # START DATABASE SYSTEM
