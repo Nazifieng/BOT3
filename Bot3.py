@@ -474,8 +474,6 @@ def bot2_group_message_listener(message):
             or "[Babu rubutu]"
         )
 
-        _BOT2_TASK_WAKE.set()
-        _BOT2_API_WAKE.set()
 
         # DEBUG LOG
         BOT2_LOGGER.info(
@@ -527,14 +525,27 @@ def bot2_group_message_listener(message):
     ]
 )
 def bot2_group_message_handler(message):
-    # A new message in the configured Clip channel is the wake signal.
-    # Workers then query PostgreSQL for pending/review_1 work.
-    try:
-        if message.chat and str(message.chat.id) == str(CLIP_CHANNEL_VIDEO):
-            _BOT2_TASK_WAKE.set()
-            _BOT2_API_WAKE.set()
-    except Exception:
-        BOT2_LOGGER.exception("BOT2 TASK WAKE SIGNAL FAILED")
+    # A new Clip-channel message is the ONLY runtime trigger for the API
+    # reactivation check. Check eligible OFF APIs first, then wake workers
+    # unconditionally, even if PostgreSQL/API checking raises an error.
+    if message.chat and str(message.chat.id) == str(CLIP_CHANNEL_VIDEO):
+        try:
+            clip2_reactivate_expired_apis()
+        except Exception:
+            BOT2_LOGGER.exception(
+                "BOT2 API REACTIVATION CHECK FAILED ON CLIP WAKE"
+            )
+        finally:
+            # Wake workers only when at least one API is ON. Otherwise leave
+            # queued tasks parked and notify the Gemini/API admin destination.
+            if clip2_api_available_or_alert():
+                try:
+                    clip2_release_waiting_api_tasks()
+                except Exception:
+                    BOT2_LOGGER.exception("BOT2 WAIT_API TASK RELEASE FAILED")
+                else:
+                    _BOT2_TASK_WAKE.set()
+
     bot2_group_message_listener(message)
 
 
@@ -614,7 +625,8 @@ BOT2_LOGGER = logging.getLogger("CLIP_BOT_2")
 
 _BOT2_STOP = threading.Event()
 _BOT2_TASK_WAKE = threading.Event()
-_BOT2_API_WAKE = threading.Event()
+_BOT2_NO_API_ALERT_SENT = False
+_BOT2_NO_API_ALERT_LOCK = threading.RLock()
 _BOT2_STARTED = False
 _BOT2_START_LOCK = threading.Lock()
 
@@ -767,21 +779,41 @@ def clip2_gemini_admin_send(message, append=False):
 def clip2_gemini_task_status(task_id, api_number, pass_number=None,
                              model_index=None, model_name=None, status=None,
                              api_started=False, task_complete=False,
-                             api_off=False):
+                             api_off=False, api_name=None):
     """One compact, editable Gemini status message per task."""
     task_key = str(task_id)
     with _BOT2_GEMINI_DEBUG_LOCK:
         state = _BOT2_GEMINI_DEBUG_MESSAGES.get(task_key)
         if state is None:
-            state = {"message_id": None, "apis": {}, "text": ""}
+            state = {"message_id": None, "apis": {}, "text": "", "off_apis": []}
             _BOT2_GEMINI_DEBUG_MESSAGES[task_key] = state
         item = state["apis"].setdefault(
-            int(api_number), {"rounds": {1: {}, 2: {}, 3: {}}, "complete": False, "off": False}
+            int(api_number), {"rounds": {1: {}, 2: {}, 3: {}}, "complete": False, "off": False, "name": None}
         )
+        if api_name:
+            item["name"] = str(api_name)
         if api_started:
             item["rounds"] = {1: {}, 2: {}, 3: {}}
             item["complete"] = False
             item["off"] = False
+            try:
+                off_conn = clip2_db()
+                try:
+                    off_cur = off_conn.cursor()
+                    off_cur.execute("""
+                        SELECT id, COALESCE(api_name, '')
+                        FROM apis
+                        WHERE status = 'OFF'
+                        ORDER BY id ASC
+                    """)
+                    state["off_apis"] = [
+                        f"ID {row[0]}" + (f" ({row[1]})" if row[1] else "")
+                        for row in off_cur.fetchall()
+                    ]
+                finally:
+                    off_conn.close()
+            except Exception:
+                BOT2_LOGGER.exception("GEMINI_OFF_API_STATUS_LOOKUP_FAILED")
         if model_index is not None and pass_number in (1, 2, 3):
             item["rounds"][int(pass_number)][int(model_index)] = (
                 f"{model_name} {status or '❓'}"
@@ -794,7 +826,10 @@ def clip2_gemini_task_status(task_id, api_number, pass_number=None,
         rows = []
         for number in sorted(state["apis"]):
             api = state["apis"][number]
-            rows.append(f"API {number}" + (" ❌" if api["off"] else " ✅"))
+            api_title = f"API DB ID {number}"
+            if api.get("name"):
+                api_title += f" ({api['name']})"
+            rows.append(api_title + (" ❌ OFF" if api["off"] else " 🟢 RUNNING/ON"))
             for round_no in (1, 2, 3):
                 round_items = api["rounds"][round_no]
                 if round_no > 1 and round_items:
@@ -802,9 +837,11 @@ def clip2_gemini_task_status(task_id, api_number, pass_number=None,
                 for idx in sorted(round_items):
                     rows.append(f"{idx}: {round_items[idx]}")
             if api["complete"]:
-                rows.append(f"API {number} Task Complete ✅🎊")
-            elif api["off"]:
-                rows.append(f"API {number} OFF")
+                rows.append(f"API DB ID {number} Task Complete ✅🎊")
+        if state.get("off_apis"):
+            rows.append("OFF APIs: " + ", ".join(state["off_apis"]))
+        else:
+            rows.append("OFF APIs: Babu")
         text = "\n".join(rows)[:3900]
         state["text"] = text
         try:
@@ -2118,11 +2155,14 @@ TABBACI: ...%
     # HTTP errors, quota limits, congestion, empty or malformed answers do not count.
     # Carry complete answers from a failed earlier API into the next API.
     # Do not count quota/network/model errors as candidates.
+    # Keep this API's accepted answers across rounds. Only a structured
+    # "Amsa ta zo" response (complete fields or explicit uncertainty) counts.
+    # Technical failures, missing models, timeouts and malformed answers do not.
     valid_answers = [
         item for item in candidates
-        if item.get("api_number") != api_number
+        if item.get("api_number") == api_number
         and (clip2_gemini_candidate_verified(item) or item.get("_uncertain"))
-    ][-2:]
+    ][-3:]
     model_locks = _BOT2_MODEL_LOCKS
     if not model_locks:
         model_locks.update({name: threading.Lock() for name in GEMINI_MODELS})
@@ -2160,22 +2200,26 @@ TABBACI: ...%
 
     admin_gem(
         "FULL MODEL PASS STARTED",
-        f"API #{api_number} | Round {pass_number}/3 | "
+        f"API DB ID {api_number} | Round {pass_number}/3 | "
         f"Za a gwada duk models {len(GEMINI_MODELS)} a jere. "
         f"Candidates da aka riƙe daga baya: {len(candidates)}."
     )
 
-    # Keep trying configured models until three COMPLETE answers arrive.
-    # Errors and weak/incomplete answers are not counted.
+    # Three accepted answers are the normal limit. If they do not agree,
+    # exactly one additional accepted answer is allowed as a bonus (four total).
+    # Failed requests and invalid answers never consume this allowance.
     for model_index, model_name in enumerate(GEMINI_MODELS, start=1):
-        if len(valid_answers) >= 3:
+        if len(valid_answers) >= 4:
             break
+        # Do not count the same successful model again in a later round.
+        if any(item.get("model") == model_name for item in valid_answers):
+            continue
         model_lock = model_locks.setdefault(model_name, threading.Lock())
         model_lock.acquire()
         attempted_models += 1
         admin_gem(
             "MODEL ATTEMPT",
-            f"API #{api_number} | Round {pass_number}/3 | "
+            f"API DB ID {api_number} | Round {pass_number}/3 | "
             f"Model {model_index}/{len(GEMINI_MODELS)}: {model_name} | "
             f"Valid candidates={len(candidates)}"
         )
@@ -2326,17 +2370,27 @@ TABBACI: ...%
                     clip2_gemini_task_status(task_id, api_number, task_complete=True)
                     return (third["title"], third["year"], third["actor"], third["model"])
                 admin_model_result(model_index, model_name, pass_number, "⚠️ Models 1, 2, 3 ba su tabbatar ba")
-                if pass_number >= 3:
-                    raise Bot2NeedsReview(
-                        "THREE_COMPLETE_MODEL_ANSWERS_UNCERTAIN_OR_DISAGREE_AFTER_THREE_ROUNDS: "
-                        + " | ".join(
-                            f"{item.get('model')}={item.get('title')}/{item.get('year')}"
-                            for item in valid_answers
-                        )
+                # Do not restart the three-answer count. Continue through the
+                # configured models for one bonus accepted answer only.
+
+            # The fourth accepted answer is the single bonus adjudicator.
+            # If consensus still fails, save the strongest complete candidate.
+            if len(valid_answers) == 4:
+                complete_answers = [
+                    item for item in valid_answers
+                    if clip2_gemini_candidate_verified(item)
+                ]
+                if complete_answers:
+                    winner = max(complete_answers, key=clip2_gemini_candidate_score)
+                    admin_model_result(
+                        model_index, model_name, pass_number,
+                        "✅ Bonus model 4 ya kammala — an zaɓi amsa mafi ƙarfi"
                     )
-                # Round 1/2 was inconclusive: continue to the next full round
-                # before sending the task to REVIEW_1.
-                break
+                    clip2_gemini_task_status(task_id, api_number, task_complete=True)
+                    return (
+                        winner["title"], winner["year"],
+                        winner["actor"], winner["model"]
+                    )
 
         except requests.exceptions.RequestException as error:
             category = clip2_gemini_error_category(error=error)
@@ -2385,6 +2439,65 @@ def clip2_get_enabled_apis():
         return cur.fetchall()
     finally:
         conn.close()
+
+
+def clip2_release_waiting_api_tasks():
+    """Make parked tasks claimable only after an ON API is confirmed."""
+    conn = clip2_db()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            UPDATE tasks
+            SET status = 'pending',
+                updated_at = NOW()
+            WHERE task_type = %s
+              AND status = 'wait_api'
+        """, (CLIP_TASK_TYPE,))
+        released = cur.rowcount
+        conn.commit()
+        if released:
+            BOT2_LOGGER.info("BOT2 WAIT_API TASKS RELEASED count=%s", released)
+        return released
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def clip2_api_available_or_alert():
+    """Return whether an API is ON; alert ADMIN_GEMI once while none are available."""
+    global _BOT2_NO_API_ALERT_SENT
+    try:
+        available = bool(clip2_get_enabled_apis())
+    except Exception:
+        # A database failure is not proof that every API is OFF; do not send
+        # a misleading no-API alert. Keep workers asleep until a later trigger.
+        BOT2_LOGGER.exception("BOT2 ENABLED API CHECK FAILED")
+        return False
+
+    with _BOT2_NO_API_ALERT_LOCK:
+        if available:
+            _BOT2_NO_API_ALERT_SENT = False
+            return True
+
+        if not _BOT2_NO_API_ALERT_SENT:
+            notice = (
+                "OGA MUN TARA AIKI\n"
+                "AMMA KUMA APIS SUN KARE\n"
+                "Bamu tayar da workers ba\n\n"
+                "Dan Allah ka kara mana API yanzu domin kar aiyukan suyi over"
+            )
+            try:
+                if ADMIN_GEMI:
+                    bot.send_message(int(ADMIN_GEMI), notice, parse_mode=None)
+                else:
+                    BOT2_LOGGER.error("NO API ALERT NOT SENT: ADMIN_GEMI IS NOT CONFIGURED")
+            except Exception:
+                BOT2_LOGGER.exception("BOT2 NO-API ADMIN ALERT FAILED")
+            _BOT2_NO_API_ALERT_SENT = True
+
+    return False
 
 
 def clip2_get_box_office_movies():
@@ -2441,8 +2554,14 @@ def clip2_touch_api(api_id):
 
 
 def clip2_reactivate_expired_apis():
-    conn = clip2_db()
+    """
+    Called only when a new Clip-channel message arrives.
+    Reactivate every OFF API whose disabled_at is at least 25 hours old.
+    Errors are logged and contained so they cannot block worker wake-up.
+    """
+    conn = None
     try:
+        conn = clip2_db()
         cur = conn.cursor()
         cur.execute("""
             UPDATE apis
@@ -2453,46 +2572,47 @@ def clip2_reactivate_expired_apis():
             WHERE status = 'OFF'
               AND disabled_at IS NOT NULL
               AND disabled_at <= NOW() - INTERVAL '25 hours'
+            RETURNING id, api_name
         """)
-        count = cur.rowcount
+        reactivated = cur.fetchall()
         conn.commit()
-        if count:
-            clip2_gemini_admin_send(
-                f"API CHECKER: An mayar da API {count} zuwa ON bayan awanni 25."
+
+        if reactivated:
+            details = ", ".join(
+                f"ID {row[0]} ({row[1] or 'No name'})"
+                for row in reactivated
             )
-            _BOT2_TASK_WAKE.set()
-        return count
+            clip2_gemini_admin_send(
+                "API CHECKER: An kunna APIs da suka cika awa 25: "
+                + details
+            )
+        else:
+            BOT2_LOGGER.info(
+                "API REACTIVATION CHECK: no OFF API has reached 25 hours"
+            )
+        return len(reactivated)
+
     except Exception:
-        conn.rollback()
-        BOT2_LOGGER.exception("API AUTO-REACTIVATION FAILED")
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                BOT2_LOGGER.exception(
+                    "API REACTIVATION CHECK ROLLBACK FAILED"
+                )
+        BOT2_LOGGER.exception(
+            "API AUTO-REACTIVATION CHECK FAILED; workers will still be awakened"
+        )
         return 0
+
     finally:
-        conn.close()
-
-
-def clip2_api_reactivation_loop():
-    # No hourly idle DB polling. Recheck expired OFF APIs only when a new
-    # Clip-channel message arrives; successful reactivation wakes task workers.
-    while not _BOT2_STOP.is_set():
-        _BOT2_API_WAKE.wait()
-        if _BOT2_STOP.is_set():
-            break
-        _BOT2_API_WAKE.clear()
-        clip2_reactivate_expired_apis()
-
-
-def clip2_start_api_reactivation_checker():
-    global _BOT2_API_CHECKER_STARTED
-    if _BOT2_API_CHECKER_STARTED:
-        return
-    _BOT2_API_CHECKER_STARTED = True
-    # Run once at startup, then sleep one hour between checks.
-    clip2_reactivate_expired_apis()
-    threading.Thread(
-        target=clip2_api_reactivation_loop,
-        daemon=True,
-        name="bot2-api-reactivation"
-    ).start()
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                BOT2_LOGGER.exception(
+                    "API REACTIVATION CHECK CONNECTION CLOSE FAILED"
+                )
 
 
 class Bot2AllApisExhausted(RuntimeError):
@@ -2548,10 +2668,16 @@ def clip2_gemini_identify(frame_paths, task_id, user_name, user_id, monitor_id):
 
     candidates = []
     last_error = None
-    for api_number, (api_id, api_name, api_key) in enumerate(api_rows, start=1):
-        api_label = api_name or f"API {api_number}"
+    for api_id, api_name, api_key in api_rows:
+        api_number = int(api_id)  # Use the actual primary key from the apis table.
+        api_label = api_name or f"API DB ID {api_number}"
         clip2_touch_api(api_id)
-        clip2_gemini_task_status(task_id, api_number, api_started=True)
+        clip2_gemini_task_status(
+            task_id, api_number, api_started=True, api_name=api_label
+        )
+        api_candidate_count_before = sum(
+            1 for item in candidates if item.get("api_number") == api_number
+        )
 
         for pass_number in (1, 2, 3):
             try:
@@ -2576,14 +2702,18 @@ def clip2_gemini_identify(frame_paths, task_id, user_name, user_id, monitor_id):
                 last_error = error
                 raise
 
-        # Disable an API only after three complete rounds without a DB-ready answer.
-        reason = (
-            f"Three complete rounds of {len(GEMINI_MODELS)} models each "
-            f"failed to produce an acceptable movie identification. "
-            f"Retained candidates={len(candidates)}."
+        api_candidate_count_after = sum(
+            1 for item in candidates if item.get("api_number") == api_number
         )
-        clip2_set_api_off(api_id, reason)
-        clip2_gemini_task_status(task_id, api_number, api_off=True)
+        if api_candidate_count_after == api_candidate_count_before:
+            # OFF only when this API produced zero "Amsa ta zo" responses
+            # throughout all three rounds. Any valid response keeps it ON.
+            reason = (
+                f"No model returned an answer in three complete rounds. "
+                f"API DB ID={api_number}; API name={api_label}."
+            )
+            clip2_set_api_off(api_id, reason)
+            clip2_gemini_task_status(task_id, api_number, api_off=True)
 
     raise Bot2AllApisExhausted(
         "ALL_DATABASE_APIS_EXHAUSTED_AFTER_THREE_FULL_MODEL_ROUNDS: "
@@ -2993,14 +3123,25 @@ Shedar biya na kudi'''
 
     last_error = None
     any_valid_model_response = False
-    for api_number, (api_id, api_name, api_key) in enumerate(api_rows, start=1):
+    for api_id, api_name, api_key in api_rows:
+        api_number = int(api_id)  # Actual database API ID, not a sequence number.
+        api_label = api_name or f"API DB ID {api_number}"
         clip2_touch_api(api_id)
-        clip2_gemini_task_status(task_id, api_number, api_started=True)
+        clip2_gemini_task_status(
+            task_id, api_number, api_started=True, api_name=api_label
+        )
         candidates = []
         failures = []
         api_had_valid_model_response = False
         for pass_number in (1, 2, 3):
             for model_index, model_name in enumerate(GEMINI_MODELS, start=1):
+                # Count only parsed model responses marked "Amsa ta zo".
+                # Errors/timeouts/missing models/empty responses do not count.
+                if len(candidates) >= 4:
+                    break
+                # A successful model is not counted again in a later round.
+                if any(item.get("model") == model_name for item in candidates):
+                    continue
                 model_lock = _BOT2_MODEL_LOCKS.setdefault(model_name, threading.Lock())
                 with model_lock:
                     try:
@@ -3107,7 +3248,21 @@ Shedar biya na kudi'''
                         failures.append(f"{model_name}: {error}")
                         clip2_gemini_task_status(task_id, api_number, pass_number,
                                                  model_index, model_name, "❓ Error")
-        # Image identification is best-effort: after all three rounds, return
+            # Three normal accepted responses plus one bonus accepted response
+            # is the maximum for this API. Technical failures do not use a slot.
+            if len(candidates) >= 4:
+                break
+        if not api_had_valid_model_response:
+            reason = (
+                f"No model returned an answer in three complete rounds. "
+                f"API DB ID={api_number}; API name={api_label}."
+            )
+            clip2_set_api_off(api_id, reason)
+            clip2_gemini_task_status(task_id, api_number, api_off=True)
+
+        # Image identification is best-effort: after the accepted-answer limit
+        # (three normal answers plus one bonus), return the strongest structured
+        # visual answer instead of continuing through more models/rounds.
         # the strongest structured visual answer instead of disabling an API
         # merely because the image has limited evidence or models disagree.
         if candidates:
@@ -3151,7 +3306,7 @@ Shedar biya na kudi'''
         )
 
     # Gemini successfully processed the image but could not identify a supported movie.
-    clip2_gemini_task_status(task_id, 1, task_complete=True)
+    clip2_gemini_task_status(task_id, api_number, task_complete=True)
     return ("BA A GANE BA", "", "Ban gane ba", " + ".join(GEMINI_MODELS),
             "Babu", "movie_not_identified", "not_identified")
 
@@ -3264,7 +3419,7 @@ def clip2_process_image_task(task_id, user_id, payload, pyro_message,
 
 def clip2_requeue_after_all_apis_exhausted(task_id, user_id, reason):
     """
-    Return the task to pending and remove Bot 2's saved work state.
+    Park the task in wait_api until at least one API is ON.
     No new database columns are used; only existing payload keys are removed.
     """
     bot2_payload_keys = [
@@ -3279,7 +3434,7 @@ def clip2_requeue_after_all_apis_exhausted(task_id, user_id, reason):
         cur = conn.cursor()
         cur.execute("""
             UPDATE tasks
-            SET status = 'pending',
+            SET status = 'wait_api',
                 assigned_worker = NULL,
                 error_message = %s,
                 payload = COALESCE(payload, '{}'::jsonb) - %s::text[],
@@ -4450,7 +4605,7 @@ def clip2_process_one_task(
     except Bot2AllApisExhausted as error:
 
         BOT2_LOGGER.warning(
-            "BOT2 ALL APIS EXHAUSTED; TASK PARKED PENDING task=%s user=%s",
+            "BOT2 ALL APIS EXHAUSTED; TASK PARKED WAIT_API task=%s user=%s",
             task_id,
             user_id
         )
@@ -4472,10 +4627,8 @@ def clip2_process_one_task(
                 "⏸️ BOT 2 — DUK API SUN KARE\n"
                 "━━━━━━━━━━━━━━━━━━━━\n"
                 f"Task: {task_id}\nUser: {user_id}\n"
-                "An mayar da task zuwa PENDING.\n"
-                "An share video cache, frames da sauran temporary files.\n"
-                "Bot zai jira API; idan an ƙara API ko an dawo da OFF zuwa ON, "
-                "za a ci gaba da cache idan yana nan."
+                "An mayar da task zuwa WAIT_API.\n"
+                "Ba za a sake ɗaukar task ɗin ba sai an samu API ON."
             )
         else:
             clip2_admin_send(
@@ -4625,7 +4778,7 @@ def bot2_clip_database_poller(worker_id):
 
             # No DB/API checks while asleep. A Clip-channel message or API
             # reactivation wakes workers and triggers the next DB lookup.
-            if not clip2_get_enabled_apis():
+            if not clip2_api_available_or_alert():
                 continue
 
             row = clip2_get_next_task()
@@ -4642,7 +4795,8 @@ def bot2_clip_database_poller(worker_id):
                 task_id, user_id, payload, pending_monitor_id,
                 worker_id=worker_id
             )
-            _BOT2_TASK_WAKE.set()
+            if clip2_api_available_or_alert():
+                _BOT2_TASK_WAKE.set()
         except Exception as error:
             BOT2_LOGGER.exception("BOT2 DATABASE POLLER ERROR worker=%s", worker_id)
             poller_error_text = (
@@ -4808,10 +4962,9 @@ def clip2_startup():
         )
 
         # ----------------------------------------------------
-        # 7. START DATABASE POLLER + API REACTIVATION CHECKER
+        # 7. START DATABASE POLLERS
+        # API reactivation is checked only on a new Clip-channel message.
         # ----------------------------------------------------
-
-        clip2_start_api_reactivation_checker()
 
         for worker_id in BOT2_WORKER_IDS:
             threading.Thread(
