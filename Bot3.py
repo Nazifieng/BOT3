@@ -549,6 +549,95 @@ def bot2_group_message_handler(message):
     bot2_group_message_listener(message)
 
 
+# ============================================================
+# BOT 2 — ONE-TIME TASK REQUEUE
+# ============================================================
+
+def bot2_requeue_specific_task_once():
+
+    task_id = "f95a85fc-0d67-45ce-9a52-567b2150ac94"
+
+    conn = None
+    cur = None
+
+    try:
+        conn = get_all_chat_db_conn()
+        cur = conn.cursor()
+
+        # Persistent record prevents the same task being reset
+        # again after Render restarts.
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS bot2_manual_requeue_once (
+                task_id UUID PRIMARY KEY,
+                requeued_at TIMESTAMPTZ DEFAULT NOW()
+            )
+        """)
+
+        cur.execute("""
+            WITH claimed AS (
+                INSERT INTO bot2_manual_requeue_once (task_id)
+                SELECT task_id
+                FROM tasks
+                WHERE task_id = %s
+                  AND LOWER(status) = 'complete'
+                ON CONFLICT (task_id) DO NOTHING
+                RETURNING task_id
+            )
+            UPDATE tasks
+            SET
+                status = 'pending',
+                assigned_worker = NULL,
+                lease_until = NULL,
+                heartbeat_at = NULL,
+                started_at = NULL,
+                completed_at = NULL,
+                error_message = NULL,
+                updated_at = NOW()
+            WHERE task_id = %s
+              AND LOWER(status) = 'complete'
+              AND task_id IN (
+                  SELECT task_id FROM claimed
+              )
+            RETURNING task_id
+        """, (task_id, task_id))
+
+        result = cur.fetchone()
+        conn.commit()
+
+        if result:
+            print(
+                f"✅ TASK {task_id} SUCCESSFULLY "
+                "MOVED FROM COMPLETE TO PENDING"
+            )
+        else:
+            print(
+                f"ℹ️ TASK {task_id}: "
+                "Already requeued, not complete, or not found."
+            )
+
+    except Exception:
+        if conn:
+            conn.rollback()
+
+        print("❌ ONE-TIME TASK REQUEUE FAILED")
+        BOT2_LOGGER.exception(
+            "BOT2 ONE-TIME TASK REQUEUE ERROR"
+        )
+
+    finally:
+        if cur:
+            cur.close()
+        if conn:
+            conn.close()
+
+
+# Run once during Bot 2 startup
+bot2_requeue_specific_task_once()
+
+# ============================================================
+# END ONE-TIME TASK REQUEUE
+# ============================================================
+
 
 # BOT 2 — FULL DEBUG MOVIE SCANNER
 # BOT 1 COMPATIBLE
