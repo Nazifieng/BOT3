@@ -2374,23 +2374,20 @@ TABBACI: ...%
                 # configured models for one bonus accepted answer only.
 
             # The fourth accepted answer is the single bonus adjudicator.
-            # If consensus still fails, save the strongest complete candidate.
-            if len(valid_answers) == 4:
-                complete_answers = [
-                    item for item in valid_answers
-                    if clip2_gemini_candidate_verified(item)
-                ]
-                if complete_answers:
-                    winner = max(complete_answers, key=clip2_gemini_candidate_score)
-                    admin_model_result(
-                        model_index, model_name, pass_number,
-                        "✅ Bonus model 4 ya kammala — an zaɓi amsa mafi ƙarfi"
-                    )
-                    clip2_gemini_task_status(task_id, api_number, task_complete=True)
-                    return (
-                        winner["title"], winner["year"],
-                        winner["actor"], winner["model"]
-                    )
+            # Once three normal answers plus the bonus have arrived, finish
+            # this API immediately. Never rotate to the next API after reaching
+            # four accepted responses; choose the strongest of all four.
+            if len(valid_answers) >= 4:
+                winner = max(valid_answers, key=clip2_gemini_candidate_score)
+                admin_model_result(
+                    model_index, model_name, pass_number,
+                    "✅ Bonus model 4 ya kammala — an zaɓi amsa mafi ƙarfi"
+                )
+                clip2_gemini_task_status(task_id, api_number, task_complete=True)
+                return (
+                    winner["title"], winner["year"],
+                    winner["actor"], winner["model"]
+                )
 
         except requests.exceptions.RequestException as error:
             category = clip2_gemini_error_category(error=error)
@@ -2756,6 +2753,18 @@ def clip2_visual_review_media(media_paths, media_type, task_id):
         return {"classification": "normal", "confidence": 0, "reason": "review_unavailable"}
 
     prompt = """You are a visual content safety and movie-poster layout classifier.
+
+MANDATORY FIRST CHECK — EXPLICIT NUDITY / PORNOGRAPHIC CONTENT:
+Before checking anything else, inspect every supplied image carefully for clearly visible
+sexual nudity or pornographic sexual activity. For a single image, inspect the whole image.
+For video, inspect ALL supplied sampled frames (the 10 frames from the video), not just the
+first frame. Look for clearly visible exposed intimate body parts or explicit sexual activity.
+If this is clearly present in at least one image/frame, return classification
+"explicit_nudity" with high confidence and briefly state the visible evidence. Stop there;
+do not attempt movie identification or poster counting.
+If explicit nudity is not clearly present, continue with the existing classification rules
+below without assuming that ordinary skin exposure is sexual.
+
 Inspect the supplied image(s) carefully. Return ONLY valid JSON with:
 {
   "classification": "explicit_nudity" | "multiple_movie_posters" | "normal",
