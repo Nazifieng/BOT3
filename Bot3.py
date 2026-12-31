@@ -544,7 +544,7 @@ def bot2_group_message_handler(message):
                 except Exception:
                     BOT2_LOGGER.exception("BOT2 WAIT_API TASK RELEASE FAILED")
                 else:
-                    _BOT2_TASK_WAKE.set()
+                    clip2_wake_workers()
 
     bot2_group_message_listener(message)
 
@@ -643,6 +643,16 @@ BOT2_WORKER_COUNT = 3
 BOT2_WORKER_IDS = [f"CLIP_BOT_2_{i}" for i in range(1, BOT2_WORKER_COUNT + 1)]
 _BOT2_WORKER_LOCAL = threading.local()
 _BOT2_TASK_LOCKS = {worker_id: threading.Lock() for worker_id in BOT2_WORKER_IDS}
+# Each worker has its own wake event so one worker cannot consume another's signal.
+_BOT2_WORKER_WAKE_EVENTS = {
+    worker_id: threading.Event() for worker_id in BOT2_WORKER_IDS
+}
+
+
+def clip2_wake_workers():
+    """Wake every idle worker independently."""
+    for worker_wake_event in _BOT2_WORKER_WAKE_EVENTS.values():
+        worker_wake_event.set()
 _BOT2_MODEL_LOCKS = {model: threading.Lock() for model in GEMINI_MODELS} if "GEMINI_MODELS" in globals() else {}
 
 _BOT2_CURRENT_TASK = None
@@ -1312,6 +1322,70 @@ def clip2_pending_admin_notice(
 # ============================================================
 # ATOMIC TASK CLAIM
 # ============================================================
+
+def clip2_claim_next_task(worker_id):
+    """Atomically select and claim one available task for this worker."""
+    conn = clip2_db()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            WITH candidate AS (
+                SELECT task_id, user_id
+                FROM tasks
+                WHERE task_type = %s
+                  AND (
+                        (
+                            status IN ('pending', 'review_1')
+                            AND (
+                                payload->>'bot2_next_retry_at' IS NULL
+                                OR (payload->>'bot2_next_retry_at')::timestamptz <= NOW()
+                            )
+                        )
+                        OR (
+                            status IN ('processing', 'downloading',
+                                       'extracting_frames', 'identifying')
+                            AND (lease_until IS NULL OR lease_until < NOW())
+                        )
+                  )
+                ORDER BY priority DESC, created_at ASC
+                FOR UPDATE SKIP LOCKED
+                LIMIT 1
+            )
+            UPDATE tasks AS task
+            SET status = 'processing',
+                assigned_worker = %s,
+                started_at = COALESCE(task.started_at, NOW()),
+                heartbeat_at = NOW(),
+                lease_until = NOW() + (%s * INTERVAL '1 second'),
+                attempts = task.attempts + CASE
+                    WHEN task.status IN ('pending', 'review_1') THEN 1
+                    ELSE 0
+                END,
+                payload = COALESCE(task.payload, '{}'::jsonb)
+                          || jsonb_build_object('bot2_claim_origin', task.status),
+                updated_at = NOW()
+            FROM candidate
+            WHERE task.task_id = candidate.task_id
+            RETURNING task.task_id, task.user_id, task.payload
+        """, (CLIP_TASK_TYPE, worker_id, BOT2_LEASE_SECONDS))
+
+        row = cur.fetchone()
+        if row:
+            cur.execute("""
+                UPDATE workers
+                SET current_task_id = %s,
+                    last_heartbeat = NOW(),
+                    updated_at = NOW()
+                WHERE worker_id = %s
+            """, (row[0], worker_id))
+        conn.commit()
+        return row
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
 
 def clip2_claim_task(task_id, user_id):
 
@@ -4122,7 +4196,8 @@ def clip2_process_one_task(
     user_id,
     raw_payload,
     pending_monitor_id=None,
-    worker_id=None
+    worker_id=None,
+    task_already_claimed=False
 ):
 
     global _BOT2_CURRENT_TASK
@@ -4156,11 +4231,12 @@ def clip2_process_one_task(
         # 1. CLAIM TASK
         # ----------------------------------------------------
 
-        if not clip2_claim_task(
-            task_id,
-            user_id
-        ):
-            return
+        if not task_already_claimed:
+            if not clip2_claim_task(
+                task_id,
+                user_id
+            ):
+                return
 
         clip2_admin_debug(
             task_id,
@@ -4757,51 +4833,61 @@ def clip2_recover_interrupted_tasks():
 
 def bot2_clip_database_poller(worker_id):
     _BOT2_WORKER_LOCAL.worker_id = worker_id
+    worker_wake_event = _BOT2_WORKER_WAKE_EVENTS[worker_id]
     BOT2_LOGGER.info("BOT2 WORKER POLLER STARTED worker=%s", worker_id)
     clip2_admin_send(f"🟢 BOT 2 WORKER ONLINE\\nWorker: {worker_id}")
 
-    # One startup recovery scan; after an empty result the worker sleeps on an
-    # in-memory event and makes no idle PostgreSQL polling queries.
+    # Each worker scans once at startup, then sleeps on its own event.
+    # After finishing a task, it immediately looks for another unclaimed task.
     startup_scan = True
     while not _BOT2_STOP.is_set():
         try:
-            if _BOT2_TASK_LOCKS[worker_id].locked():
-                _BOT2_STOP.wait(0.5)
-                continue
-
             if not startup_scan:
-                _BOT2_TASK_WAKE.wait()
+                worker_wake_event.wait()
                 if _BOT2_STOP.is_set():
                     break
-                _BOT2_TASK_WAKE.clear()
+                worker_wake_event.clear()
             startup_scan = False
 
-            # No DB/API checks while asleep. A Clip-channel message or API
-            # reactivation wakes workers and triggers the next DB lookup.
             if not clip2_api_available_or_alert():
                 continue
 
-            row = clip2_get_next_task()
+            # Selection and claim happen atomically in PostgreSQL.
+            row = clip2_claim_next_task(worker_id)
             if not row:
-                # If a new Clip message arrived during the DB query, scan again.
-                if _BOT2_TASK_WAKE.is_set():
-                    continue
                 continue
+
             task_id, user_id, payload = row
             payload = clip2_json(payload)
-            pending_monitor_id = clip2_pending_admin_notice(task_id, user_id, payload)
-            BOT2_LOGGER.info("PENDING TASK FOUND worker=%s task=%s user=%s", worker_id, task_id, user_id)
-            clip2_process_one_task(
-                task_id, user_id, payload, pending_monitor_id,
-                worker_id=worker_id
+            pending_monitor_id = clip2_pending_admin_notice(
+                task_id, user_id, payload
             )
+            BOT2_LOGGER.info(
+                "TASK CLAIMED atomically worker=%s task=%s user=%s",
+                worker_id, task_id, user_id
+            )
+
+            clip2_process_one_task(
+                task_id,
+                user_id,
+                payload,
+                pending_monitor_id,
+                worker_id=worker_id,
+                task_already_claimed=True
+            )
+
+            # This worker is free now: immediately scan DB again.
             if clip2_api_available_or_alert():
-                _BOT2_TASK_WAKE.set()
+                worker_wake_event.set()
+
         except Exception as error:
-            BOT2_LOGGER.exception("BOT2 DATABASE POLLER ERROR worker=%s", worker_id)
+            BOT2_LOGGER.exception(
+                "BOT2 DATABASE POLLER ERROR worker=%s", worker_id
+            )
             poller_error_text = (
                 f"🔴 BOT 2 DATABASE POLLER ERROR\\nWorker: {worker_id}\\n"
-                f"Category: {clip2_classify_error(error)}\\nError: {str(error)[:1500]}"
+                f"Category: {clip2_classify_error(error)}\\n"
+                f"Error: {str(error)[:1500]}"
             )
             clip2_admin_send(poller_error_text)
             clip2_gemini_admin_send(poller_error_text)
