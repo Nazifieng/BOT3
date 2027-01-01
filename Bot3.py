@@ -601,6 +601,8 @@ BOT2_ADVISORY_LOCK_ID = 7348291056712345  # Unique lock for this Bot 2 scanner
 
 # Fixed source-video group used by Bot 1 and Bot 2.
 CLIP_CHANNEL_VIDEO = -1004449824546
+WAKEUP_GROUP = -1005602532096
+
 
 GEMINI_API_KEY = os.getenv(
     "GEMINI_API_KEY", ""
