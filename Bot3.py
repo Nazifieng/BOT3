@@ -1,5 +1,4 @@
 
-
 import os
 import time
 import shutil
@@ -392,7 +391,7 @@ print("✅ ALL CHAT DATABASE TABLES CREATED SUCCESSFULLY")
 
 
 
-
+WAKEUP_GROUP = -1005602532096
 # ============================================================
 # BOT 2 — MOVIE IDENTIFICATION ONLY
 # ============================================================
@@ -530,6 +529,27 @@ def bot2_group_message_handler(message):
     # reactivation check. Check eligible OFF APIs first, then wake workers
     # unconditionally, even if PostgreSQL/API checking raises an error.
     if message.chat and str(message.chat.id) == str(CLIP_CHANNEL_VIDEO):
+        # Keep a lightweight in-memory reminder until the matching media starts
+        # downloading. No database read/write is performed by this reminder.
+        document_mime = str(
+            getattr(getattr(message, "document", None), "mime_type", "") or ""
+        ).lower()
+        has_supported_media = any(
+            getattr(message, media_type, None)
+            for media_type in ("photo", "video", "animation", "video_note")
+        ) or (
+            getattr(message, "document", None)
+            and document_mime.startswith(("image/", "video/"))
+        )
+        if has_supported_media:
+            try:
+                clip2_track_pending_download(
+                    message.chat.id, message.message_id
+                )
+            except Exception:
+                BOT2_LOGGER.exception(
+                    "BOT2 FAILED TO REGISTER IN-MEMORY DOWNLOAD REMINDER"
+                )
         try:
             clip2_reactivate_expired_apis()
         except Exception:
@@ -657,6 +677,13 @@ _BOT2_WORKER_ACK_EVENTS = {
 # Prevent overlapping wake requests from clearing each other's ACKs.
 _BOT2_WORKER_WAKE_LOCK = threading.Lock()
 
+# In-memory reminders for source messages that have not reached download yet.
+# This is deliberately independent of PostgreSQL and is cleared on process restart.
+_BOT2_DOWNLOAD_REMINDERS = {}
+_BOT2_DOWNLOAD_REMINDERS_LOCK = threading.RLock()
+_BOT2_DOWNLOAD_REMINDER_THREAD = None
+BOT2_DOWNLOAD_REMINDER_SECONDS = 10
+
 
 def clip2_wake_workers():
     """Broadcast to all workers together and await in-memory ACKs (3 rounds max)."""
@@ -699,6 +726,69 @@ def clip2_wake_workers():
                     worker_id
                 )
         return results
+
+
+def clip2_remind_pending_downloads():
+    """Re-wake all workers while received source messages await download."""
+    global _BOT2_DOWNLOAD_REMINDER_THREAD
+    with _BOT2_DOWNLOAD_REMINDERS_LOCK:
+        if not _BOT2_DOWNLOAD_REMINDERS:
+            return False
+        if (
+            _BOT2_DOWNLOAD_REMINDER_THREAD is not None
+            and _BOT2_DOWNLOAD_REMINDER_THREAD.is_alive()
+        ):
+            return True
+
+        def reminder_loop():
+            global _BOT2_DOWNLOAD_REMINDER_THREAD
+            while not _BOT2_STOP.is_set():
+                if _BOT2_STOP.wait(BOT2_DOWNLOAD_REMINDER_SECONDS):
+                    break
+                with _BOT2_DOWNLOAD_REMINDERS_LOCK:
+                    pending = tuple(_BOT2_DOWNLOAD_REMINDERS.keys())
+                if not pending:
+                    break
+                BOT2_LOGGER.info(
+                    "DOWNLOAD REMINDER: waking all workers for pending source messages=%s",
+                    len(pending)
+                )
+                clip2_wake_workers()
+            with _BOT2_DOWNLOAD_REMINDERS_LOCK:
+                _BOT2_DOWNLOAD_REMINDER_THREAD = None
+
+        _BOT2_DOWNLOAD_REMINDER_THREAD = threading.Thread(
+            target=reminder_loop,
+            daemon=True,
+            name="bot2-download-reminder"
+        )
+        _BOT2_DOWNLOAD_REMINDER_THREAD.start()
+        return True
+
+
+def clip2_track_pending_download(chat_id, message_id):
+    """Remember a received media message until its worker starts downloading it."""
+    key = (int(chat_id), int(message_id))
+    with _BOT2_DOWNLOAD_REMINDERS_LOCK:
+        _BOT2_DOWNLOAD_REMINDERS[key] = time.monotonic()
+    BOT2_LOGGER.info(
+        "DOWNLOAD REMINDER REGISTERED chat_id=%s message_id=%s", *key
+    )
+    clip2_remind_pending_downloads()
+    return key
+
+
+def clip2_clear_pending_download(chat_id, message_id):
+    """Stop reminders as soon as the matching source message begins download."""
+    key = (int(chat_id), int(message_id))
+    with _BOT2_DOWNLOAD_REMINDERS_LOCK:
+        removed = _BOT2_DOWNLOAD_REMINDERS.pop(key, None) is not None
+    if removed:
+        BOT2_LOGGER.info(
+            "DOWNLOAD REMINDER CLEARED — DOWNLOAD STARTED chat_id=%s message_id=%s",
+            *key
+        )
+    return removed
 
 
 _BOT2_MODEL_LOCKS = {model: threading.Lock() for model in GEMINI_MODELS} if "GEMINI_MODELS" in globals() else {}
@@ -3458,6 +3548,7 @@ def clip2_process_image_task(task_id, user_id, payload, pyro_message,
             pass
         clip2_admin_debug(task_id, user_name, user_id, "IMAGE DOWNLOAD START",
                           "Ana sauke hoto guda daya ta Bot 2 Pyrogram engine da yake amfani da shi wajen video.", monitor_id)
+        clip2_clear_pending_download(chat_id, message_id)
         downloaded = bot2_pyro_run_async(
             bot2_pyro_download(pyro_message, partial_path, None, None),
             timeout=BOT2_MAX_DOWNLOAD_SECONDS
@@ -3467,6 +3558,8 @@ def clip2_process_image_task(task_id, user_id, payload, pyro_message,
         if os.path.getsize(downloaded) > BOT2_MAX_IMAGE_SIZE:
             raise RuntimeError("IMAGE_EXCEEDS_50MB: " + clip2_size(os.path.getsize(downloaded)))
         os.replace(downloaded, image_path)
+    else:
+        clip2_clear_pending_download(chat_id, message_id)
     if int(payload.get("bot2_artifacts_user_id", user_id)) != user_id:
         raise RuntimeError("PERSISTED_IMAGE_USER_ID_MISMATCH")
     clip2_save_payload(task_id, user_id, {
@@ -3791,7 +3884,9 @@ def clip2_download_video(
     task_id,
     user_name,
     user_id,
-    monitor_id
+    monitor_id,
+    chat_id=None,
+    message_id=None
 ):
     progress_state = {
         "time": 0,
@@ -3811,6 +3906,9 @@ def clip2_download_video(
         ),
         monitor_id
     )
+
+    if chat_id is not None and message_id is not None:
+        clip2_clear_pending_download(chat_id, message_id)
 
     downloaded_path = bot2_pyro_run_async(
         bot2_pyro_download(
@@ -4382,6 +4480,7 @@ def clip2_process_one_task(
         cached_source_video = clip2_get_cached_video(task_id)
         source_message_for_type = None
         if cached_video_frames or cached_source_video:
+            clip2_clear_pending_download(chat_id, message_id)
             media_kind = "video"
         else:
             source_message_for_type = clip2_get_group_message(chat_id, message_id)
@@ -4484,7 +4583,9 @@ def clip2_process_one_task(
                     task_id,
                     user_name,
                     user_id,
-                    monitor_id
+                    monitor_id,
+                    chat_id=chat_id,
+                    message_id=message_id
                 )
                 video_path = clip2_task_video_path(task_id)
                 os.replace(downloaded_path, video_path)
