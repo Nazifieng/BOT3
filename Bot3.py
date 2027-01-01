@@ -649,23 +649,57 @@ _BOT2_TASK_LOCKS = {worker_id: threading.Lock() for worker_id in BOT2_WORKER_IDS
 _BOT2_WORKER_WAKE_EVENTS = {
     worker_id: threading.Event() for worker_id in BOT2_WORKER_IDS
 }
+# Acknowledgements prove that a worker thread actually received a wake signal.
+_BOT2_WORKER_ACK_EVENTS = {
+    worker_id: threading.Event() for worker_id in BOT2_WORKER_IDS
+}
+# Prevent overlapping wake requests from clearing each other's ACKs.
+_BOT2_WORKER_WAKE_LOCK = threading.Lock()
 
 
 def clip2_wake_workers():
-    """Wake every idle worker independently."""
-    for worker_wake_event in _BOT2_WORKER_WAKE_EVENTS.values():
-        worker_wake_event.set()
+    """Broadcast to all workers together and await in-memory ACKs (3 rounds max)."""
+    worker_ids = tuple(BOT2_WORKER_IDS)
+    with _BOT2_WORKER_WAKE_LOCK:
+        for worker_id in worker_ids:
+            _BOT2_WORKER_ACK_EVENTS[worker_id].clear()
+
+        acknowledged = set()
+        for attempt in range(1, 4):
+            # Every retry broadcasts to all three workers at the same time.
+            for worker_id in worker_ids:
+                _BOT2_WORKER_WAKE_EVENTS[worker_id].set()
+
+            deadline = time.monotonic() + 2.0
+            for worker_id in worker_ids:
+                if worker_id in acknowledged:
+                    continue
+                remaining = max(0.0, deadline - time.monotonic())
+                if _BOT2_WORKER_ACK_EVENTS[worker_id].wait(timeout=remaining):
+                    acknowledged.add(worker_id)
+
+            missing = [worker_id for worker_id in worker_ids if worker_id not in acknowledged]
+            if not missing:
+                BOT2_LOGGER.info(
+                    "ALL BOT2 WORKERS ACKNOWLEDGED WAKE attempt=%s workers=%s",
+                    attempt, ", ".join(worker_ids)
+                )
+                break
+            BOT2_LOGGER.warning(
+                "WORKER WAKE ACKS MISSING attempt=%s/3 workers=%s",
+                attempt, ", ".join(missing)
+            )
+
+        results = {worker_id: worker_id in acknowledged for worker_id in worker_ids}
+        for worker_id, ok in results.items():
+            if not ok:
+                BOT2_LOGGER.error(
+                    "WORKER WAKE NOT ACKNOWLEDGED after 3 broadcasts worker=%s",
+                    worker_id
+                )
+        return results
 
 
-def clip2_send_completion_to_wakeup_group(message):
-    """Send a completion notice to WAKEUP_GROUP, then wake all idle workers."""
-    sent = bot.send_message(
-        int(WAKEUP_GROUP),
-        str(message)[:3900],
-        parse_mode=None
-    )
-    clip2_wake_workers()
-    return sent
 _BOT2_MODEL_LOCKS = {model: threading.Lock() for model in GEMINI_MODELS} if "GEMINI_MODELS" in globals() else {}
 
 _BOT2_CURRENT_TASK = None
@@ -3498,9 +3532,9 @@ def clip2_process_image_task(task_id, user_id, payload, pyro_message,
     clip2_admin_debug(task_id, user_name, user_id, "IMAGE IDENTIFICATION COMPLETED",
                       "✅ An ajiye amsar hoton a result_json.\n\n" + summary +
                       f"\n\nModel: {model}\nMedia: IMAGE", monitor_id)
-    clip2_send_completion_to_wakeup_group("🎉 BOT 2 — IMAGE TASK COMPLETED\n"
-                                         f"User: {user_name}\nTask: {task_id}\n\n{summary}\n\n"
-                                         f"Model: {model}\nDatabase: SAVED")
+    clip2_admin_send("🎉 BOT 2 — IMAGE TASK COMPLETED\n"
+                     f"User: {user_name}\nTask: {task_id}\n\n{summary}\n\n"
+                     f"Model: {model}\nDatabase: SAVED")
     shutil.rmtree(clip2_review_frames_dir(task_id), ignore_errors=True)
 
 
@@ -4650,7 +4684,7 @@ def clip2_process_one_task(
         # 13. ADMIN COMPLETION
         # ----------------------------------------------------
 
-        clip2_send_completion_to_wakeup_group(
+        clip2_admin_send(
             (
                 "🎉 BOT 2 — TASK COMPLETED\n"
                 "━━━━━━━━━━━━━━━━━━━━\n"
@@ -4844,10 +4878,22 @@ def clip2_recover_interrupted_tasks():
         conn.close()
 
 
+def clip2_worker_acknowledge_wakeup(worker_id):
+    """Acknowledge a wake signal in Python memory only; never write to the DB."""
+    ack_event = _BOT2_WORKER_ACK_EVENTS.get(worker_id)
+    if ack_event is None:
+        BOT2_LOGGER.error("WORKER WAKE ACK UNKNOWN WORKER worker=%s", worker_id)
+        return False
+    ack_event.set()
+    BOT2_LOGGER.info("WORKER WAKE ACKNOWLEDGED worker=%s", worker_id)
+    return True
+
+
 def bot2_clip_database_poller(worker_id):
     _BOT2_WORKER_LOCAL.worker_id = worker_id
     worker_wake_event = _BOT2_WORKER_WAKE_EVENTS[worker_id]
     BOT2_LOGGER.info("BOT2 WORKER POLLER STARTED worker=%s", worker_id)
+    clip2_worker_acknowledge_wakeup(worker_id)
     clip2_admin_send(f"🟢 BOT 2 WORKER ONLINE\\nWorker: {worker_id}")
 
     # Each worker scans once at startup, then sleeps on its own event.
@@ -4860,6 +4906,7 @@ def bot2_clip_database_poller(worker_id):
                 if _BOT2_STOP.is_set():
                     break
                 worker_wake_event.clear()
+                clip2_worker_acknowledge_wakeup(worker_id)
             startup_scan = False
 
             if not clip2_api_available_or_alert():
