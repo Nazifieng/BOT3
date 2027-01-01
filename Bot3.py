@@ -525,10 +525,15 @@ def bot2_group_message_listener(message):
     ]
 )
 def bot2_group_message_handler(message):
-    # A new Clip-channel message is the ONLY runtime trigger for the API
-    # reactivation check. Check eligible OFF APIs first, then wake workers
-    # unconditionally, even if PostgreSQL/API checking raises an error.
+    # Keep a lightweight in-memory marker for every new Clip-channel message.
+    # The database remains the only source of actual tasks; this marker only
+    # prevents idle workers from sleeping while a Clip task is still unresolved.
     if message.chat and str(message.chat.id) == str(CLIP_CHANNEL_VIDEO):
+        try:
+            clip2_memory_mark_clip_message(message.chat.id, message.message_id)
+        except Exception:
+            BOT2_LOGGER.exception("BOT2 CLIP MEMORY MARK FAILED")
+
         try:
             clip2_reactivate_expired_apis()
         except Exception:
@@ -544,7 +549,7 @@ def bot2_group_message_handler(message):
                 except Exception:
                     BOT2_LOGGER.exception("BOT2 WAIT_API TASK RELEASE FAILED")
                 else:
-                    clip2_wake_workers()
+                    clip2_wake_workers(reset_backoff=True)
 
     bot2_group_message_listener(message)
 
@@ -649,10 +654,66 @@ _BOT2_TASK_LOCKS = {worker_id: threading.Lock() for worker_id in BOT2_WORKER_IDS
 _BOT2_WORKER_WAKE_EVENTS = {
     worker_id: threading.Event() for worker_id in BOT2_WORKER_IDS
 }
+# A new Clip message increments this generation so every worker resets its
+# adaptive idle polling delay immediately, without another database query.
+_BOT2_POLL_RESET_LOCK = threading.Lock()
+_BOT2_POLL_RESET_GENERATION = 0
+BOT2_IDLE_POLL_BACKOFF_SECONDS = (3, 6, 12, 20)
+
+# Memory-only Clip message tracking. No database table or extra DB polling
+# is introduced when this set is empty.
+_BOT2_CLIP_MEMORY_LOCK = threading.RLock()
+_BOT2_CLIP_MEMORY_PENDING = set()
+_BOT2_MEMORY_TASK_KEYS = {}
 
 
-def clip2_wake_workers():
-    """Wake every idle worker independently."""
+def clip2_memory_mark_clip_message(chat_id, message_id):
+    key = (int(chat_id), int(message_id))
+    with _BOT2_CLIP_MEMORY_LOCK:
+        _BOT2_CLIP_MEMORY_PENDING.add(key)
+    return key
+
+
+def clip2_memory_has_pending():
+    with _BOT2_CLIP_MEMORY_LOCK:
+        return bool(_BOT2_CLIP_MEMORY_PENDING)
+
+
+def clip2_memory_bind_task(task_id, payload):
+    try:
+        chat_id, message_id = clip2_get_source_ids(payload)
+        key = (int(chat_id), int(message_id))
+    except Exception:
+        return False
+    with _BOT2_CLIP_MEMORY_LOCK:
+        _BOT2_MEMORY_TASK_KEYS[str(task_id)] = key
+        _BOT2_CLIP_MEMORY_PENDING.add(key)
+    return True
+
+
+def clip2_wakeup_send_result(task_id, message):
+    """Send a completed task result to WAKEUP_GROUP, then clear only its marker."""
+    sent_message = bot.send_message(
+        int(WAKEUP_GROUP),
+        str(message)[:3900],
+        parse_mode=None
+    )
+    with _BOT2_CLIP_MEMORY_LOCK:
+        key = _BOT2_MEMORY_TASK_KEYS.pop(str(task_id), None)
+        if key is not None:
+            _BOT2_CLIP_MEMORY_PENDING.discard(key)
+    # If another Clip item is still pending, keep workers awake.
+    if clip2_memory_has_pending():
+        clip2_wake_workers()
+    return sent_message
+
+
+def clip2_wake_workers(reset_backoff=False):
+    """Wake every idle worker independently; optionally reset idle backoff."""
+    global _BOT2_POLL_RESET_GENERATION
+    if reset_backoff:
+        with _BOT2_POLL_RESET_LOCK:
+            _BOT2_POLL_RESET_GENERATION += 1
     for worker_wake_event in _BOT2_WORKER_WAKE_EVENTS.values():
         worker_wake_event.set()
 _BOT2_MODEL_LOCKS = {model: threading.Lock() for model in GEMINI_MODELS} if "GEMINI_MODELS" in globals() else {}
@@ -3449,7 +3510,8 @@ def clip2_process_image_task(task_id, user_id, payload, pyro_message,
             "💾 An rubuta sakamakon a tasks.result_json.",
             monitor_id, status="ERROR" if visual_review.get("classification") == "explicit_nudity" else "INFO"
         )
-        clip2_admin_send(
+        clip2_wakeup_send_result(
+            task_id,
             "⚠️ BOT 2 — IMAGE REVIEW ALERT\n"
             f"User: {user_name}\nTask: {task_id}\n"
             f"Result: {visual_label}\n"
@@ -3487,9 +3549,12 @@ def clip2_process_image_task(task_id, user_id, payload, pyro_message,
     clip2_admin_debug(task_id, user_name, user_id, "IMAGE IDENTIFICATION COMPLETED",
                       "✅ An ajiye amsar hoton a result_json.\n\n" + summary +
                       f"\n\nModel: {model}\nMedia: IMAGE", monitor_id)
-    clip2_admin_send("🎉 BOT 2 — IMAGE TASK COMPLETED\n"
-                     f"User: {user_name}\nTask: {task_id}\n\n{summary}\n\n"
-                     f"Model: {model}\nDatabase: SAVED")
+    clip2_wakeup_send_result(
+        task_id,
+        "🎉 BOT 2 — IMAGE TASK COMPLETED\n"
+        f"User: {user_name}\nTask: {task_id}\n\n{summary}\n\n"
+        f"Model: {model}\nDatabase: SAVED"
+    )
     shutil.rmtree(clip2_review_frames_dir(task_id), ignore_errors=True)
 
 
@@ -4538,7 +4603,8 @@ def clip2_process_one_task(
                 "💾 An rubuta sakamakon a tasks.result_json.",
                 monitor_id, status="ERROR"
             )
-            clip2_admin_send(
+            clip2_wakeup_send_result(
+                task_id,
                 "⚠️ BOT 2 — VIDEO REVIEW ALERT\n"
                 f"User: {user_name}\nTask: {task_id}\n"
                 f"Result: {visual_label}\n"
@@ -4639,13 +4705,14 @@ def clip2_process_one_task(
         # 13. ADMIN COMPLETION
         # ----------------------------------------------------
 
-        clip2_admin_send(
+        clip2_wakeup_send_result(
+            task_id,
             (
                 "🎉 BOT 2 — TASK COMPLETED\n"
                 "━━━━━━━━━━━━━━━━━━━━\n"
                 f"👤 User: {user_name}\n"
-                f"🆔 User ID: <code>{user_id}</code>\n"
-                f"🧾 Task ID: <code>{task_id}</code>\n\n"
+                f"🆔 User ID: {user_id}\n"
+                f"🧾 Task ID: {task_id}\n\n"
                 f"🎬 Sunan fim: {title}\n"
                 f"📅 Shekara: {year or 'Ba a tabbatar ba'}\n"
                 f"⭐ Jarumi: {actor}\n"
@@ -4837,30 +4904,64 @@ def bot2_clip_database_poller(worker_id):
     _BOT2_WORKER_LOCAL.worker_id = worker_id
     worker_wake_event = _BOT2_WORKER_WAKE_EVENTS[worker_id]
     BOT2_LOGGER.info("BOT2 WORKER POLLER STARTED worker=%s", worker_id)
-    clip2_admin_send(f"🟢 BOT 2 WORKER ONLINE\\nWorker: {worker_id}")
+    clip2_admin_send(f"🟢 BOT 2 WORKER ONLINE\nWorker: {worker_id}")
 
-    # Each worker scans once at startup, then sleeps on its own event.
-    # After finishing a task, it immediately looks for another unclaimed task.
+    # Each worker scans once at startup. If memory says unresolved Clip work
+    # exists but all DB tasks are currently claimed, use adaptive polling:
+    # 3s -> 6s -> 12s -> 20s (capped). A new Clip message wakes all workers
+    # immediately and resets this worker's delay to 3 seconds.
     startup_scan = True
+    poll_delay = BOT2_IDLE_POLL_BACKOFF_SECONDS[0]
+    with _BOT2_POLL_RESET_LOCK:
+        seen_reset_generation = _BOT2_POLL_RESET_GENERATION
+
     while not _BOT2_STOP.is_set():
         try:
             if not startup_scan:
-                worker_wake_event.wait()
+                if clip2_memory_has_pending():
+                    worker_wake_event.wait(poll_delay)
+                else:
+                    worker_wake_event.wait()
                 if _BOT2_STOP.is_set():
                     break
                 worker_wake_event.clear()
+
             startup_scan = False
+
+            # Detect a fresh Clip wake and reset this worker's adaptive delay.
+            with _BOT2_POLL_RESET_LOCK:
+                current_reset_generation = _BOT2_POLL_RESET_GENERATION
+            if current_reset_generation != seen_reset_generation:
+                seen_reset_generation = current_reset_generation
+                poll_delay = BOT2_IDLE_POLL_BACKOFF_SECONDS[0]
 
             if not clip2_api_available_or_alert():
                 continue
 
-            # Selection and claim happen atomically in PostgreSQL.
+            # Selection and claim remain exclusively in PostgreSQL.
             row = clip2_claim_next_task(worker_id)
             if not row:
+                if clip2_memory_has_pending():
+                    # No claimable DB row (possibly all tasks are claimed).
+                    # Increase the next wait without continuously querying DB.
+                    try:
+                        delay_index = BOT2_IDLE_POLL_BACKOFF_SECONDS.index(poll_delay)
+                    except ValueError:
+                        delay_index = 0
+                    poll_delay = BOT2_IDLE_POLL_BACKOFF_SECONDS[
+                        min(delay_index + 1, len(BOT2_IDLE_POLL_BACKOFF_SECONDS) - 1)
+                    ]
+                else:
+                    # No unresolved in-memory Clip marker: restore fast first
+                    # scan for the next event-driven wake.
+                    poll_delay = BOT2_IDLE_POLL_BACKOFF_SECONDS[0]
                 continue
 
+            # A real DB task was found; reset delay for the next idle period.
+            poll_delay = BOT2_IDLE_POLL_BACKOFF_SECONDS[0]
             task_id, user_id, payload = row
             payload = clip2_json(payload)
+            clip2_memory_bind_task(task_id, payload)
             pending_monitor_id = clip2_pending_admin_notice(
                 task_id, user_id, payload
             )
@@ -4878,7 +4979,8 @@ def bot2_clip_database_poller(worker_id):
                 task_already_claimed=True
             )
 
-            # This worker is free now: immediately scan DB again.
+            # After finishing, immediately check DB again. This worker remains
+            # independent of the other workers and does not wait for them.
             if clip2_api_available_or_alert():
                 worker_wake_event.set()
 
@@ -4887,8 +4989,8 @@ def bot2_clip_database_poller(worker_id):
                 "BOT2 DATABASE POLLER ERROR worker=%s", worker_id
             )
             poller_error_text = (
-                f"🔴 BOT 2 DATABASE POLLER ERROR\\nWorker: {worker_id}\\n"
-                f"Category: {clip2_classify_error(error)}\\n"
+                f"🔴 BOT 2 DATABASE POLLER ERROR\nWorker: {worker_id}\n"
+                f"Category: {clip2_classify_error(error)}\n"
                 f"Error: {str(error)[:1500]}"
             )
             clip2_admin_send(poller_error_text)
